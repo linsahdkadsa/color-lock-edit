@@ -1,72 +1,143 @@
 # Methodology
 
-## Objective
+## Two separate questions
 
-Verify a narrow invariant: decoded pixels outside an explicit local edit
-influence must be identical to the decoded original PNG.
+The pipeline never treats one metric as proof of everything:
 
-The method separates two questions:
+1. **Invariant**: did any protected decoded pixel change?
+2. **Integration**: does the generated region meet the original naturally?
 
-1. Is the edit mask semantically complete?
-2. Given that mask, did the compositor preserve every protected pixel?
+The first can be answered deterministically. The second is measured through
+registration and seam diagnostics but still requires visual review.
 
-`color-lock-edit` answers the second question deterministically. A human or
-another upstream tool remains responsible for the first.
+## Explicit zones
 
-## Effective edit influence
+An object mask and interaction mask are combined by per-pixel maximum. A
+protect mask, when supplied, must not overlap either editable zone. Effective
+alpha zero defines the protected region.
 
-The input mask is normalized to an 8-bit edit alpha:
+Soft interaction values implement the transition. If the mask contains such
+values, they define the seam measurement band. A hard mask uses a
+morphological boundary ring.
 
-- edit mode uses the mask directly;
-- protect mode subtracts it from 255;
-- optional feathering blurs the normalized edit alpha.
+## Crop and registration
 
-Pixels with effective alpha greater than zero are edit-influence pixels.
-Pixels with effective alpha equal to zero are protected pixels.
+`crop_context` derives a bounding box only from an explicit mask and adds
+bounded padding. It does not infer the semantic target.
 
-This definition prevents soft-mask edges from being incorrectly scored as
-protected.
+`crop-prepare` writes the crop, crop-relative object/interaction masks, and a
+manifest containing original size, mode, bbox, crop size, and padding.
+`crop-restore` requires that manifest. Exact-size crops paste directly;
+dimension-only changes require an explicit opt-in and a near-equal aspect
+ratio. The saved restoration sidecar makes the coordinate method auditable.
+
+The crop package also writes:
+
+- a clean protect mask;
+- a visual guide with red object and cyan interaction zones;
+- JSON evidence with crop-relative and normalized zone coordinates.
+
+The guide is never composited into the result and is not a trusted model mask.
+It can be supplied as a separately labeled reference to editors that accept
+multiple inputs. A model may still ignore it, so registration, frozen-plate
+compositing, and quality gates remain mandatory.
+
+Registration accepts:
+
+- identity for equal-size images;
+- exact patch insertion for an explicitly supplied destination box;
+- explicitly opted-in full-frame resizing.
+
+A luminance-gradient correlation over the protected reference region detects
+large layout disagreement while remaining less sensitive than RGB comparison
+to a global color shift. It is a diagnostic, not a general image registration
+algorithm.
+
+## Local color matching
+
+Color statistics are estimated only from a narrow protected ring outside the
+edit influence. The correction may use RGB means, Lab means, or L* only.
+Shifts are bounded, and an alpha mask controls where the correction applies.
+
+For object insertion, interaction-only scope avoids recoloring the new object.
+For removal, all-scope may be useful because the former object region becomes
+new background.
 
 ## Integer compositing
 
 Each channel is blended as:
 
 ```text
-result = (original × (255 - alpha) + edited × alpha + 127) // 255
+result = (original * (255 - alpha) + edited * alpha + 127) // 255
 ```
 
-Pixels with alpha zero are explicitly overwritten with the original values.
-The saved PNG is reloaded, then verified again.
+Pixels with alpha zero are explicitly overwritten with original decoded
+values. The PNG is saved, reloaded, and verified again.
 
-## Color metrics
+## Protected metrics
 
-RGB values are interpreted as sRGB and converted to CIE Lab using a D65 white
-point. `mean_color_delta_e76` is the Euclidean distance between the mean Lab
-color of the original protected region and the mean Lab color of the result
-protected region.
+Protected RGB/RGBA values are compared directly. Strict pass requires:
 
-This scene-mean color metric detects global tone drift. It does not measure
-structural similarity. The pixel-change and mean absolute RGB metrics detect
-texture, geometry, resampling, and alpha changes.
+- zero changed pixels;
+- zero mean absolute RGB-channel difference;
+- zero mean-color Delta E76.
 
-## PNG and decoded-pixel scope
+For RGBA, an alpha-only protected change also fails.
 
-The guarantee concerns decoded RGB/RGBA pixels, not byte-identical PNG files.
-PNG encoders may use different chunk order or compression while decoding to
-the same pixels.
+## Seam diagnostics
 
-JPEG output is outside scope because lossy encoding can alter protected pixels
-even when the in-memory composite was exact.
+Original and final RGB pixels are converted from sRGB to CIE Lab with a D65
+white point. The seam band reports per-pixel Delta E76 mean, P95, maximum, and
+mean component shifts.
 
-## Reproducible validation
+These values measure change against the original, not semantic correctness.
+Large differences can be legitimate when a boundary band includes removed
+content. Always inspect the final image and heatmap.
 
-Public tests use program-generated synthetic images. They cover:
+## Boundary discontinuity diagnostics
 
-- rectangle, polygon, grayscale, edit, and protect masks;
-- hard and feathered alpha;
-- RGB and RGBA;
-- size mismatch rejection;
-- exact protected compositing;
-- deliberate protected-pixel pollution;
-- stable JSON fields;
-- end-to-end CLI operation.
+The quality gate also measures adjacent pixel pairs that cross the object,
+interaction, and combined edit boundaries. It compares the result's L* change
+field with the original and reports:
+
+- mean, P95, and maximum boundary change jumps;
+- mean, P95, and maximum excess gradient over the original;
+- the longest continuous horizontal or vertical anomalous run;
+- the maximum anomaly position.
+
+The overlay draws the combined edit boundary in cyan, the object boundary in
+yellow, and changes over the configured L* threshold in red. Straight-run
+detection is useful for rectangular patch artifacts, but it can also flag a
+legitimate long edge. It therefore produces REVIEW rather than claiming a
+semantic failure.
+
+## Candidate selection and quality states
+
+The no-match plate composite is the baseline. Local matching is selected only
+when it does not worsen seam mean Delta E76, seam P95 Delta E76, or boundary
+change P95 beyond a small numeric tolerance. Otherwise the pipeline records
+the rejection reasons and falls back to the baseline.
+
+- `PASS`: measured registration, protected pixels, seam, and boundary gates
+  pass.
+- `REVIEW`: protected pixels are safe, but a seam or boundary needs human
+  inspection.
+- `FAIL`: registration or protected-pixel evidence is unsafe.
+
+Invalid, empty, conflicting, or mismatched masks remain input errors. A
+quality status is evidence for the measured gates, not proof of semantic
+correctness.
+
+## Heatmap
+
+The heatmap visualizes per-pixel Delta E76. Exact zero pixels are black.
+Positive differences are scaled by the image's 95th percentile so local
+changes remain visible without claiming a fixed perceptual threshold.
+
+## Reproducible public validation
+
+Public tests use generated arrays and shapes. They cover the legacy workflow,
+three-zone masks, RGB/RGBA, bounded matching, registration failures, saved PNG
+verification, heatmaps, stable JSON, and end-to-end benchmark commands.
+Quality-gate tests additionally cover boundary anomalies, candidate fallback,
+PASS/REVIEW/FAIL decisions, RGB/RGBA, and saved-PNG re-verification.

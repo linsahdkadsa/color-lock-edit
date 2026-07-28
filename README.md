@@ -1,27 +1,64 @@
 # color-lock-edit
 
-Deterministic pixel protection and verification for local AI image edits.
+Model-agnostic orchestration, deterministic pixel protection, and measurable
+seam diagnostics for local AI image edits.
 
-Generative image editing commonly re-encodes the whole frame. A prompt such as
-"do not change the background color" is a semantic preference, not a pixel
-constraint. `color-lock-edit` treats the decoded original image as a frozen
-beauty plate, accepts edited pixels only inside an explicit mask, and verifies
-that every protected RGB/RGBA pixel is unchanged.
+Generative editors commonly re-encode or regenerate the whole frame even when
+the request names one object. A prompt such as "keep the background color
+unchanged" is a semantic preference. It is not a pixel constraint.
+
+`color-lock-edit` separates the two:
+
+- a **prompt constraint** asks the model to preserve something;
+- a **pixel constraint** copies decoded pixels from the original plate and
+  verifies that they are identical after the PNG is saved and reloaded.
+
+Version 0.2 added a model-independent pipeline for raw AI edits, explicit
+object/interaction/protect zones, bounded local color matching, registration
+diagnostics, seam-ring measurements, heatmaps, and A/B benchmark bundles.
+
+Version 0.3-alpha1 adds a fail-closed quality gate. It compares the no-match
+and locally matched candidates, keeps color matching only when seam mean,
+seam P95, and boundary discontinuity do not worsen, and labels the result
+`PASS`, `REVIEW`, or `FAIL`.
+
+Version 0.3-alpha2 adds a provider-independent local-crop package and explicit
+coordinate restoration. It also documents a tested prompt contract for
+object containment, local rendering match, and crop-border invariants. Prompt
+wording remains a soft constraint; the plate composite is the hard lock.
+
+Version 0.3-alpha3 adds a visual mask guide and machine-readable crop context.
+Editors that accept multiple image references can receive the clean crop as
+the edit target and the guide as a spatial-only reference. This helps the
+model distinguish full object replacement from interaction-only pixels.
 
 ## What it does
 
-- Composites a same-size edited PNG over an original PNG.
-- Accepts grayscale PNG, rectangle, or polygon masks.
-- Supports masks that describe either the edit or protected region.
-- Supports RGB and RGBA images.
-- Optionally feathers the effective edit alpha.
-- Saves PNG and reloads it before final verification.
-- Reports protected-region pixel changes, RGB difference, mean-color CIE76,
-  and Lab component shifts.
-- Fails explicitly instead of silently resizing images.
+- Preserves the original `composite`, `verify`, `report`, and `run` commands.
+- Accepts RGB and RGBA PNG images.
+- Accepts grayscale, rectangle, and polygon masks in the legacy workflow.
+- Accepts separate object, interaction, and protect masks in the pipeline.
+- Registers same-size edits, exact edited crops, or explicitly opted-in
+  full-frame resizes.
+- Prepares local edit crops with object/interaction masks and a coordinate
+  manifest, then restores model output without guessing its placement.
+- Writes `crop-guide.png`, `crop-protect-mask.png`, and `crop-context.json` so
+  an external editor can be told exactly where object and interaction effects
+  belong.
+- Uses only a local boundary reference for optional RGB, luminance, or Lab
+  matching.
+- Composites over a frozen original plate.
+- Saves and reloads the PNG before final verification.
+- Proves decoded protected pixels are unchanged.
+- Reports seam mean/P95/maximum Delta E76, Delta L*, Delta a*, and Delta b*.
+- Writes JSON, Markdown, and a perceptual-difference heatmap.
+- Creates no-match versus color-matched benchmark bundles.
+- Detects measurable straight or hard mask-boundary discontinuities.
+- Automatically falls back when local color matching worsens a candidate.
+- Emits machine-readable quality decisions without claiming semantic proof.
 
-It does not generate images, infer masks, remove backgrounds, or promise that
-pixels inside the edit influence are color-locked.
+It does not generate images, infer correct masks, automatically align arbitrary
+compositions, or promise that pixels inside the edit influence stay unchanged.
 
 ## Installation
 
@@ -34,18 +71,22 @@ python -m venv .venv
 python -m pip install -e ".[dev]"
 ```
 
-Activate the virtual environment using the command appropriate for your shell,
-or prefix the commands below with the environment's Python executable.
+On Windows PowerShell:
 
-## Quick start
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\color-lock.exe --version
+```
 
-Generate the copyright-safe example assets:
+## Quick start: deterministic legacy workflow
+
+Generate the copyright-safe example:
 
 ```bash
 python examples/synthetic-product/generate_example.py
 ```
 
-Run the complete pipeline:
+Then run:
 
 ```bash
 color-lock run \
@@ -58,143 +99,253 @@ color-lock run \
   --report examples/synthetic-product/REPORT.md
 ```
 
-The multiline examples use POSIX shell continuation. In PowerShell, put the
-command on one line or replace each trailing `\` with a backtick.
+## AI edit pipeline
 
-The synthetic edited image intentionally contains a global color shift. The
-result accepts its local masked prop but copies decoded original pixels
-everywhere else.
-
-## Commands
-
-### Composite
+The pipeline receives an already-produced AI edit. The core package does not
+upload images or call a model.
 
 ```bash
-color-lock composite \
+color-lock pipeline \
   --original original.png \
-  --edited edited.png \
-  --mask edit-mask.png \
-  --mask-mode edit \
-  --output result.png
-```
-
-### Verify
-
-```bash
-color-lock verify \
-  --original original.png \
-  --result result.png \
-  --mask edit-mask.png \
-  --mask-mode edit \
+  --edited raw-ai-edit.png \
+  --object-mask object-mask.png \
+  --interaction-mask interaction-mask.png \
+  --protect-mask protect-mask.png \
+  --color-match lab \
+  --color-match-scope interaction \
+  --max-color-shift 8 \
+  --quality-gate \
+  --output result.png \
   --json metrics.json \
-  --strict
+  --report REPORT.md \
+  --heatmap difference.png
 ```
 
-`--strict` exits with status `2` if any decoded RGB/RGBA pixel in the protected
-region changed.
+With `--quality-gate`, the output directory also receives `quality.json`,
+`QUALITY_REPORT.md`, and `boundary-overlay.png`. The CLI exits with `0` for
+`PASS`, `3` for `REVIEW`, and `2` for `FAIL`. Diagnostic artifacts are still
+written for REVIEW and FAIL so the decision remains auditable.
 
-### Report
+Use `--color-match-scope interaction` for inserting or replacing a colored
+object so that the correction does not recolor its interior. For object
+removal, the object region becomes generated background, so
+`--color-match-scope all` can be appropriate.
+
+### Size and registration
+
+The safe defaults do not resize.
+
+- Same-size full frame: identity registration.
+- Exact generated crop: provide `--edited-bbox x0,y0,x1,y1`; the crop size must
+  exactly equal the destination box.
+- Mismatched full frame: fails unless `--allow-full-frame-resize` is explicitly
+  provided. The report records `explicit_full_frame_resize`, original/target
+  sizes, and the protected-region gradient correlation.
+- `--min-registration-score` makes low-correlation registration fail instead
+  of producing a misleading result.
+
+Explicit resizing is a documented fallback, not a claim of geometric
+equivalence. Crop generation is preferred.
+
+### Local crop generation
+
+Prepare a provider-independent package before calling an image editor:
 
 ```bash
-color-lock report --metrics metrics.json --output REPORT.md
+color-lock crop-prepare \
+  --original original.png \
+  --object-mask object-mask.png \
+  --interaction-mask interaction-mask.png \
+  --protect-mask protect-mask.png \
+  --padding 96 \
+  --output-dir crop-package
 ```
 
-### Rectangle and polygon masks
+The package contains:
 
-The right and bottom rectangle coordinates are exclusive:
+- `crop-input.png`: the clean model edit target;
+- object, interaction, edit, and protect crop masks;
+- `crop-guide.png`: red object zone plus cyan interaction-only zone;
+- `crop-context.json`: crop-relative bboxes, normalized coordinates, coverage,
+  legend, and prompt constraints;
+- `crop-manifest.json`: original coordinates required for restoration.
+
+When the editor accepts multiple image references, pass `crop-input.png` as
+the only edit target and `crop-guide.png` as a spatial guide. Explicitly tell
+the model never to render the guide tint, outlines, legend, or text. If the
+editor cannot accept a guide, use the clean crop alone. Never substitute the
+guide for the edit target.
+
+Restore the returned clean image to the recorded coordinates:
 
 ```bash
-color-lock run ... --rect 120,80,420,360
+color-lock crop-restore \
+  --original original.png \
+  --generated generated-crop.png \
+  --manifest crop-package/crop-manifest.json \
+  --allow-crop-resize \
+  --output restored-ai-edit.png
 ```
 
-Polygon points use image pixel coordinates:
+`--allow-crop-resize` is explicit and accepts only a near-equal aspect ratio;
+otherwise restoration fails. The sidecar `restored-ai-edit.restore.json`
+records the source size, target crop size, bbox, method, and tolerance.
+
+Use the [prompt contract](docs/PROMPT_CONTRACT.md) to reduce model freedom:
+state one local change, contain the object and contact effects, match local
+rendering, preserve crop borders, and prohibit global recolor/reframing. Do not
+confuse this probabilistic instruction with pixel protection.
+
+## A/B benchmark
 
 ```bash
-color-lock run ... --polygon "120,80 420,95 390,360 140,330"
+color-lock benchmark \
+  --original original.png \
+  --edited raw-ai-edit.png \
+  --object-mask object-mask.png \
+  --interaction-mask interaction-mask.png \
+  --protect-mask protect-mask.png \
+  --color-match lab \
+  --quality-gate \
+  --output-dir benchmark-output
 ```
 
-Exactly one of `--mask`, `--rect`, or `--polygon` is required.
+The bundle includes:
 
-## Mask semantics
+- `original.png`
+- `raw-ai-edit.png`
+- `registered-ai-edit.png` and `direct-ai-metrics.json`
+- `crop-stitch-result.png` (frozen plate, no local match)
+- `color-locked-result.png`
+- `object-mask.png`, `interaction-mask.png`, `protect-mask.png`
+- `difference-heatmap.png`
+- `metrics.json`
+- `REPORT.md`
+- `COMPARISON.md`
+- `result.png`, containing the automatically selected candidate
+- `quality.json`, `QUALITY_REPORT.md`, and `boundary-overlay.png`
 
-With `--mask-mode edit`:
+An optional `--prompt-only prompt-only.png` preserves another model result in
+the same bundle.
 
-- `0` means copy the original pixel.
-- `255` means use the edited pixel.
-- Intermediate values alpha-blend original and edited pixels.
+## Zone semantics
 
-With `--mask-mode protect`, those meanings are inverted before compositing.
+Three masks separate different responsibilities:
 
-`--feather N` applies a Gaussian blur of radius `N` to the effective edit
-alpha. Any pixel whose final alpha is non-zero belongs to the edit influence.
-Only pixels whose final alpha is exactly zero are verified as protected.
+1. **Object mask**: the inserted, removed, or replaced object. White allows
+   full replacement.
+2. **Interaction mask**: contact shadow, reflection, light spill, occlusion,
+   fog, and soft transition pixels. Grayscale values blend the edit.
+3. **Protect mask**: immutable pixels. White must not overlap either editable
+   zone.
 
-Shadows, reflections, fog, occlusion, and light spill are legitimate edit
-effects. Include them in the edit mask instead of expecting them to change
-protected pixels.
+The effective edit alpha is the maximum of the object and interaction masks.
+Pixels whose effective alpha is zero are protected. If an explicit protect
+mask is omitted, it is derived from that rule.
 
-## Verification metrics
-
-The JSON and Markdown reports include:
-
-- image width, height, and mode;
-- edit-influence and protected-region coverage;
-- protected pixels changed by any RGB/RGBA channel;
-- protected pixels whose maximum RGB-channel difference exceeds `3/255`;
-- mean absolute protected RGB-channel difference;
-- CIE76 distance between protected-region mean Lab colors;
-- `ΔL*`, `Δa*`, and `Δb*`;
-- the location and values of the maximum protected difference;
-- strict zero-difference pass/fail.
-
-Strict pass requires:
-
-```text
-protected changed-pixel rate = 0
-protected mean absolute RGB difference = 0
-protected mean-color ΔE76 = 0
-```
-
-For RGBA input, an alpha-only change also fails strict verification.
+A semantically incomplete mask can still pass the pixel invariant while
+looking wrong. Mask design remains a human or upstream-tool responsibility.
 
 ## Rendering model
 
-The workflow mirrors a controlled rendering pipeline:
+The pipeline mirrors controlled compositing:
 
-1. **Frozen beauty plate** — the original decoded image is immutable.
-2. **Object pass** — the generated or retouched subject.
-3. **Contact pass** — contact shadow and ambient occlusion.
-4. **Interaction pass** — reflections, fog, occlusion, and local light spill.
-5. **Explicit matte** — the union of every legitimately affected pixel.
-6. **Invariant check** — every pixel outside that union must equal the plate.
+1. **Frozen beauty plate**: decoded original pixels are immutable.
+2. **Object pass**: generated or retouched subject/background fill.
+3. **Contact pass**: contact shadow and ambient occlusion.
+4. **Interaction pass**: reflections, fog, occlusion, and local light spill.
+5. **Explicit matte**: union of every legitimately affected pixel.
+6. **Local match**: bounded correction estimated only from a nearby reference.
+7. **Invariant check**: every protected pixel must equal the plate.
 
-Color-match generated layers, not the final full frame.
+Color-match generated passes, never the final full frame.
 
-## Exploratory evidence
+## Metrics
 
-The workflow was developed after 30 direct generative edits across a forest
-insertion, a large science-fiction replacement, and a saturated product scene.
-Prompt-only color constraints changed the amount of drift but did not create a
-hard pixel lock. Original-plate compositing produced zero protected-region
-difference in the tested cases.
+The legacy schema remains `1.0`. Pipeline reports add schema `2.0` fields.
 
-Those source images are not included because their redistribution rights have
-not been confirmed. Public tests and examples use only program-generated
-synthetic assets.
+Protected-region strict pass requires:
+
+```text
+changed pixel rate = 0
+mean absolute RGB-channel difference = 0
+mean-color Delta E76 = 0
+```
+
+Pipeline diagnostics also report:
+
+- object, interaction, and protected coverage;
+- registration method, source/target size, and gradient correlation;
+- local color-match mode and bounded shift;
+- seam mean, P95, and maximum Delta E76;
+- seam mean Delta L*, Delta a*, and Delta b*;
+- protected RGB histogram L1 difference;
+- maximum seam anomaly and heatmap path.
+
+Quality-gate diagnostics additionally report:
+
+- selected and rejected candidates;
+- candidate rejection reasons;
+- object, interaction, and edit-boundary luminance jumps;
+- excess gradient mean/P95/maximum relative to the original;
+- the longest straight anomalous boundary run;
+- PASS/REVIEW/FAIL reasons and thresholds.
+
+Boundary metrics catch measurable transition risks; they do not understand
+whether a new contour is semantically correct.
+
+Seam Delta E measures change relative to the original in the explicit
+transition band. It is a useful A/B diagnostic, not a universal visual-quality
+score: removing an object can legitimately create large differences.
+
+## Prior art and related projects
+
+- [ComfyUI-Inpaint-CropAndStitch](https://github.com/lquesada/ComfyUI-Inpaint-CropAndStitch)
+  crops masked context and stitches an inpainted result back into the source.
+  It is the closest related mechanism. This project independently adds a
+  standalone CLI, strict decoded-pixel evidence, explicit multi-zone masks,
+  registration reporting, Delta E diagnostics, and machine-readable reports.
+- [Krita AI Diffusion](https://github.com/Acly/krita-ai-diffusion) provides a
+  mature editor-integrated selection and inpainting workflow.
+- [IOPaint](https://github.com/Sanster/IOPaint) focuses on interactive object
+  removal and replacement.
+
+Those projects help validate the workflow and user need. Their code is not
+copied. In particular, GPL code must not be incorporated into this MIT
+repository.
+
+## Claims and limitations
+
+This project can claim:
+
+- protected pixels can be deterministically copied from the original plate;
+- the tool can verify whether an AI edit polluted protected pixels;
+- it can measure local boundary color/lightness differences;
+- bounded local matching can reduce measured transition drift in suitable
+  cases.
+
+It cannot claim:
+
+- every AI model drifts by the same amount;
+- every edit becomes color-stable automatically;
+- editable pixels keep their original color;
+- the correct shadow/reflection region is discovered automatically;
+- arbitrary composition changes can be reliably registered;
+- a strict pixel pass proves visual quality.
+
+See [claims and limitations](docs/CLAIMS_AND_LIMITATIONS.md).
 
 ## Codex Skill
 
-The thin adapter lives at `skills/color-lock/`.
+The thin adapter lives at `skills/color-lock/`. Install it from:
 
-Ask Codex:
+```text
+https://github.com/linsahdkadsa/color-lock-edit/tree/main/skills/color-lock
+```
 
-> Install the `color-lock` Skill from
-> `https://github.com/linsahdkadsa/color-lock-edit/tree/main/skills/color-lock`.
-
-Alternatively, copy or link `skills/color-lock/` into your Codex skills
-directory. The Skill delegates all deterministic work to this package; it does
-not duplicate the implementation. Install this package in the same environment
-or retain the project-local `.venv` so the Skill can resolve the CLI.
+The Skill discovers explicit image and mask inputs and delegates all
+deterministic work to this CLI. It does not reimplement algorithms or call an
+image generator.
 
 ## Development
 
@@ -202,8 +353,11 @@ or retain the project-local `.venv` so the Skill can resolve the CLI.
 python -m pytest
 ```
 
-See [methodology](docs/METHODOLOGY.md),
-[claims and limitations](docs/CLAIMS_AND_LIMITATIONS.md), and
+All public tests and example images are program-generated. Private or
+license-uncertain experiments belong under `local-data/` or `local-results/`,
+both ignored by Git.
+
+See [methodology](docs/METHODOLOGY.md) and
 [contributing](CONTRIBUTING.md).
 
 ## License

@@ -1,4 +1,4 @@
 interface:
   display_name: "Color Lock"
-  short_description: "Protect and verify pixels outside image edit masks"
-  default_prompt: "Use $color-lock to composite an AI image edit over an original plate and verify protected pixels."
+  short_description: "Fail-closed local edits with protected-pixel proof"
+  default_prompt: "Use $color-lock to prepare a crop and spatial mask guide when an AI edit is still needed, or process an existing raw edit with explicit object and interaction masks; enable the quality gate, preserve protected original pixels, select the safer candidate, and report PASS, REVIEW, or FAIL evidence."

@@ -17,4 +17,5 @@ examples/**/REPORT.md
 # Local/private image experiments
 private/
 local-data/
+local-results/
 forward-test-output/
