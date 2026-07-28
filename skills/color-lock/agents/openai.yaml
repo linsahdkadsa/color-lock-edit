@@ -1,0 +1,4 @@
+interface:
+  display_name: "Color Lock"
+  short_description: "Protect and verify pixels outside image edit masks"
+  default_prompt: "Use $color-lock to composite an AI image edit over an original plate and verify protected pixels."
